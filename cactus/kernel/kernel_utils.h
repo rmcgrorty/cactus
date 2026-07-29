@@ -18,6 +18,8 @@
 #include <queue>
 #include <mutex>
 #include <condition_variable>
+#include <pthread.h>
+#include <ctime>
 #include <atomic>
 #include <future>
 #include <unistd.h>
@@ -110,6 +112,40 @@ inline void unpack_int4_as_int8x16x2(const uint8_t* ptr, int8x16_t& high_decoded
 
 namespace CactusThreading {
 
+    // libc++ declares condition_variable::wait(unique_lock&) _NOEXCEPT. When
+    // the underlying psynch_cvwait returns a spurious error (observed on
+    // long-running, high-contention pools on macOS), libc++ calls
+    // __throw_system_error *inside* that noexcept frame, so std::terminate
+    // fires before any caller-side try/catch can run. Calling pthread
+    // directly lets us treat any error as a spurious wakeup: re-check the
+    // predicate and wait again. On a persistent error, degrade to a 1ms
+    // poll instead of killing the process.
+    class RobustCondVar {
+        pthread_cond_t cv_ = PTHREAD_COND_INITIALIZER;
+
+    public:
+        RobustCondVar() = default;
+        RobustCondVar(const RobustCondVar&) = delete;
+        RobustCondVar& operator=(const RobustCondVar&) = delete;
+        ~RobustCondVar() { (void)pthread_cond_destroy(&cv_); }
+
+        template <typename Predicate>
+        void wait(std::unique_lock<std::mutex>& lock, Predicate pred) {
+            while (!pred()) {
+                int rc = pthread_cond_wait(&cv_, lock.mutex()->native_handle());
+                if (rc != 0) {
+                    lock.unlock();
+                    struct timespec ts {0, 1000000};
+                    nanosleep(&ts, nullptr);
+                    lock.lock();
+                }
+            }
+        }
+
+        void notify_one() { (void)pthread_cond_signal(&cv_); }
+        void notify_all() { (void)pthread_cond_broadcast(&cv_); }
+    };
+
     class ThreadPool {
     private:
         static constexpr size_t MAX_WORKERS = 16;
@@ -118,8 +154,8 @@ namespace CactusThreading {
         std::deque<std::function<void()>> tasks;
 
         std::mutex mutex;
-        std::condition_variable work_available;
-        std::condition_variable work_done;
+        RobustCondVar work_available;
+        RobustCondVar work_done;
 
         bool stop{false};
         std::atomic<size_t> pending_tasks{0};
@@ -130,22 +166,9 @@ namespace CactusThreading {
                 std::function<void()> task;
                 {
                     std::unique_lock<std::mutex> lock(mutex);
-                    try {
-                        work_available.wait(lock, [this] {
-                            return stop || !tasks.empty();
-                        });
-                    } catch (const std::system_error&) {
-                        // libc++ on macOS can throw std::system_error from
-                        // condition_variable::wait if the underlying pthread
-                        // primitive returns a non-zero status during shutdown
-                        // races (destructor notify_all + worker wake). Treat
-                        // as a shutdown signal: re-check predicate, exit if
-                        // stopping, otherwise loop.
-                        if (stop && tasks.empty()) {
-                            return;
-                        }
-                        continue;
-                    }
+                    work_available.wait(lock, [this] {
+                        return stop || !tasks.empty();
+                    });
 
                     if (stop && tasks.empty()) {
                         return;
