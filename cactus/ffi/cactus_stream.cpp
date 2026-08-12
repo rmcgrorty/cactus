@@ -2,7 +2,6 @@
 #include "cactus_utils.h"
 #include "telemetry/telemetry.h"
 #include <cstring>
-#include <regex>
 #include <cmath>
 #include <cstdlib>
 #include <future>
@@ -106,9 +105,37 @@ static bool fuzzy_match(const std::string& a, const std::string& b, size_t n, do
     return 1.0 - static_cast<double>(dp[n]) / static_cast<double>(n) >= threshold;
 }
 
+// Linear scan instead of std::regex: libc++'s recursive ECMA matcher
+// overflows the stack (SIGSEGV) on long inputs, and the final flush at
+// stream stop passes the largest text this ever sees. Strips (...),
+// [...] and literal "..." like the old pattern
+// R"(\([^)]*\)|\[[^\]]*\]|\.\.\.)" did.
 static std::string suppress_unwanted_text(const std::string& text) {
-    static const std::regex pattern(R"(\([^)]*\)|\[[^\]]*\]|\.\.\.)");
-    std::string result = std::regex_replace(text, pattern, "");
+    std::string result;
+    result.reserve(text.size());
+
+    size_t i = 0;
+    while (i < text.size()) {
+        char c = text[i];
+        if (c == '(') {
+            size_t close = text.find(')', i + 1);
+            if (close != std::string::npos) {
+                i = close + 1;
+                continue;
+            }
+        } else if (c == '[') {
+            size_t close = text.find(']', i + 1);
+            if (close != std::string::npos) {
+                i = close + 1;
+                continue;
+            }
+        } else if (c == '.' && i + 2 < text.size() && text[i + 1] == '.' && text[i + 2] == '.') {
+            i += 3;
+            continue;
+        }
+        result.push_back(c);
+        ++i;
+    }
 
     size_t start = result.find_first_not_of(" \t\n\r");
     if (start == std::string::npos) return "";
